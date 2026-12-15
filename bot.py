@@ -2,7 +2,7 @@
 # Requirements (requirements.txt):
 # discord.py, aiohttp, python-dotenv, psycopg2-binary
 
-import os, time, aiohttp
+import os, time, asyncio, collections, aiohttp
 from typing import Optional, Dict, List
 import discord
 from discord import app_commands
@@ -185,12 +185,20 @@ class TwitchAPI:
         if not user_ids:
             return {}
         url = "https://api.twitch.tv/helix/streams"
-        params = []
-        for uid in user_ids:
-            params.append(("user_id", uid))
-        async with self.sess.get(url, headers=await self._headers(), params=params) as r:
-            j = await r.json()
-            return {s["user_id"]: s for s in j.get("data", [])}
+        out: Dict[str, dict] = {}
+        # Twitch accepts at most 100 user_id values per request, and only returns
+        # 20 results unless "first" is raised to 100.
+        for i in range(0, len(user_ids), 100):
+            params = [("user_id", uid) for uid in user_ids[i:i + 100]]
+            params.append(("first", "100"))
+            async with self.sess.get(url, headers=await self._headers(), params=params) as r:
+                if r.status != 200:
+                    # Raise instead of returning "nobody is live", which would strip roles.
+                    raise RuntimeError(f"Twitch streams error {r.status}: {await r.text()}")
+                j = await r.json()
+                for s in j.get("data", []):
+                    out[s["user_id"]] = s
+        return out
 
 # ── Pretty helpers ─────────────────────────────────────────────────────────────
 PIRATE_PURPLE = 0x8B5CF6
@@ -222,7 +230,10 @@ class Bot(discord.Client):
         intents.message_content = True          # relay
         intents.members = True                  # add/remove roles
         intents.presences = True                # presence detection
-        super().__init__(intents=intents)
+        # max_messages: discord.py keeps the last 1000 messages (with their embeds and
+        # attachments) in RAM by default. The relay never needs them, so keep few.
+        # chunk_guilds_at_startup=False stops it downloading the whole member list at boot.
+        super().__init__(intents=intents, max_messages=50, chunk_guilds_at_startup=False)
         self.tree = app_commands.CommandTree(self)
         self.session: Optional[aiohttp.ClientSession] = None
         self.twitch: Optional[TwitchAPI] = None
@@ -249,15 +260,22 @@ bot = Bot()
 
 # ── (Optional) Forward followed channel posts from #test to a specific thread ─
 async def _forward_to_thread(src: discord.Message, thread: discord.Thread):
+    """Returns True only if every attachment was re-uploaded as a real file."""
     if isinstance(thread, discord.Thread) and thread.archived:
         try:
             await thread.edit(archived=False, locked=False)
         except Exception as e:
             print("Thread unarchive error:", e)
 
+    # Files over the server's upload limit are never downloaded (that was what
+    # was filling up the bot's memory); they are sent as links instead.
+    limit = src.guild.filesize_limit
     files = []
     attachment_links = []
     for a in src.attachments:
+        if a.size > limit:
+            attachment_links.append(a.url)
+            continue
         try:
             files.append(await a.to_file())
         except Exception as e:
@@ -265,8 +283,8 @@ async def _forward_to_thread(src: discord.Message, thread: discord.Thread):
             attachment_links.append(a.url)
 
     role_ping = f"<@&{MR_ROLE_ID}>" if MR_ROLE_ID else ""
-    original  = src.content or ""
-    content   = (role_ping + ("\n" if role_ping and original else "")) + original
+    original   = src.content or ""
+    content    = (role_ping + ("\n" if role_ping and original else "")) + original
     if not content and role_ping:
         content = role_ping
 
@@ -274,6 +292,7 @@ async def _forward_to_thread(src: discord.Message, thread: discord.Thread):
         link_text = "\n".join(attachment_links)
         content = content + ("\n" if content else "") + link_text
 
+    used_links = bool(attachment_links)
     embeds = src.embeds if src.embeds else None
     allowed = discord.AllowedMentions(roles=True, users=False, everyone=False)
 
@@ -282,39 +301,85 @@ async def _forward_to_thread(src: discord.Message, thread: discord.Thread):
     except discord.HTTPException as e:
         if e.status == 413:
             # Files too large — strip files and send links instead
-            link_text2 = "\n".join(a.url for a in src.attachments)
-            fallback = (content + ("\n" if content else "") + link_text2).strip()
+            used_links = True
+            extra = [a.url for a in src.attachments if a.url not in attachment_links]
+            fallback = (content + ("\n" if content and extra else "") + "\n".join(extra)).strip()
             await thread.send(content=fallback, embeds=embeds, allowed_mentions=allowed)
-            print(f"Marvel relay: attachment too large, sent as link instead")
+            print("Marvel relay: attachment too large, sent as link instead")
         else:
             raise
 
     print(f"Marvel relay: forwarded message {src.id} to thread {thread.id}")
+    return not used_links
+
+# IDs already relayed, so an edit can't cause a second copy (bounded so it never grows)
+_relayed = collections.deque(maxlen=200)
+
+async def _relay(message: discord.Message):
+    if message.id in _relayed:
+        return
+    dest = message.guild.get_thread(MR_THREAD_ID)
+    if dest is None:
+        # Not in cache (e.g. thread went idle/archived) — fetch it directly via the API
+        try:
+            dest = await message.guild.fetch_channel(MR_THREAD_ID)
+        except (discord.NotFound, discord.Forbidden) as e:
+            print(f"Marvel relay: could not fetch thread {MR_THREAD_ID}: {e}")
+            dest = None
+    if not isinstance(dest, discord.Thread):
+        return
+    _relayed.append(message.id)
+    try:
+        await _forward_to_thread(message, dest)
+        if DELETE_SOURCE:
+            print(f"Marvel relay: deleting source message {message.id} from #{message.channel.name}")
+            await message.delete()
+    except discord.NotFound:
+        pass  # source already deleted
+    except discord.Forbidden:
+        print("Marvel relay: missing perms (Manage Messages in #test; Send/Embed/Attach in thread).")
+    except Exception as e:
+        print("Marvel relay error:", repr(e))
+
+def _has_payload(m: discord.Message) -> bool:
+    return bool(m.content or m.embeds or m.attachments)
+
 @bot.event
 async def on_message(message: discord.Message):
     # ignore DMs & ourselves
     if not message.guild or message.author == bot.user:
         return
     # only watch the #test channel
-    if TEST_CHANNEL_ID and message.channel.id == TEST_CHANNEL_ID:
-        dest = message.guild.get_thread(MR_THREAD_ID)
-        if dest is None:
-            # Not in cache (e.g. thread went idle/archived) — fetch it directly via the API
-            try:
-                dest = await message.guild.fetch_channel(MR_THREAD_ID)
-            except (discord.NotFound, discord.Forbidden) as e:
-                print(f"Marvel relay: could not fetch thread {MR_THREAD_ID}: {e}")
-                dest = None
-        if isinstance(dest, discord.Thread):
-            try:
-                await _forward_to_thread(message, dest)
-                if DELETE_SOURCE:
-                    print(f"Marvel relay: deleting source message {message.id} from #{message.channel.name}")
-                    await message.delete()
-            except discord.Forbidden:
-                print("Marvel relay: missing perms (Manage Messages in #test; Send/Embed/Attach in thread).")
-            except Exception as e:
-                print("Marvel relay error:", repr(e))
+    if not (TEST_CHANNEL_ID and message.channel.id == TEST_CHANNEL_ID):
+        return
+    if not _has_payload(message):
+        # Marvel Rivals news is often posted empty and filled in by an edit a moment
+        # later. Wait briefly, re-read it, and relay if it has filled in; otherwise
+        # on_raw_message_edit below catches it.
+        await asyncio.sleep(4)
+        try:
+            message = await message.channel.fetch_message(message.id)
+        except (discord.NotFound, discord.Forbidden):
+            return
+        if not _has_payload(message):
+            return
+    await _relay(message)
+
+@bot.event
+async def on_raw_message_edit(payload: discord.RawMessageUpdateEvent):
+    # Raw event: works even for messages that are not in the (now small) cache.
+    if payload.channel_id != TEST_CHANNEL_ID or payload.message_id in _relayed:
+        return
+    channel = bot.get_channel(payload.channel_id)
+    if channel is None:
+        return
+    try:
+        message = await channel.fetch_message(payload.message_id)
+    except (discord.NotFound, discord.Forbidden):
+        return
+    if message.author == bot.user or not message.guild or not _has_payload(message):
+        return
+    await _relay(message)
 
 def _find_streaming_activity(activities):
     for a in activities or []:
@@ -584,7 +649,13 @@ async def check_live():
         if not twitch_ids:
             continue
 
-        streams = await bot.twitch.get_streams(twitch_ids)
+        # If Twitch is having a bad moment, skip this round instead of treating
+        # everyone as offline (which would remove roles and re-announce later).
+        try:
+            streams = await bot.twitch.get_streams(twitch_ids)
+        except Exception as e:
+            print("[live] Twitch lookup failed, skipping this tick:", e)
+            continue
         live_role = get_role_by_id_or_name(g, LIVE_ROLE_ID, LIVE_ROLE_NAME)
 
         for r in rows:
