@@ -666,7 +666,7 @@ async def check_live():
             if stream:
                 stream_id = stream.get("id")
                 if stream_id and not already_announced(tid, stream_id):
-                    u = await bot.twitch.get_user_by_login(r["twitch_login"])
+                    u = {"id": tid, "login": stream.get("user_login") or r["twitch_login"], "display_name": stream.get("user_name") or r["twitch_login"]}; db_upsert_user(int(r["discord_user_id"]), u["login"], tid, u["display_name"])
                     try:
                         await post_go_live(channel, stream, u)
                         db_set_stream_id(tid, stream_id)
