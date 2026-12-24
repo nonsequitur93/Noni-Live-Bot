@@ -633,7 +633,7 @@ async def post_go_live(channel: discord.TextChannel, stream: dict, user: dict):
     await channel.send(content=content, embed=embed)
 
 # ── Live checker (runs every 2 minutes) ────────────────────────────────────────
-@tasks.loop(minutes=2)
+@tasks.loop(seconds=30)
 async def check_live():
     print("[live] tick")
     for g in bot.guilds:
